@@ -35,6 +35,18 @@ public class WholeSubtreeUpdateTests
             new[] { 16 * 1024, 48 * 1024, 64 * 1024, 1 },
         };
         foreach (var c in cases) yield return new object[] { c };
+
+        // Every possible distance to the next eight-chunk boundary. Exercise both
+        // finishing on an aligned subtree and resuming it with a partial chunk.
+        for (int prefix = 1024; prefix < 8 * 1024; prefix += 1024)
+        {
+            yield return new object[] { new[] { prefix, 64 * 1024 - prefix } };
+            yield return new object[] { new[] { prefix - 1, 64 * 1024 - prefix + 1, 73 } };
+        }
+
+        foreach (int delta in new[] { -1, 0, 1 })
+            yield return new object[] { new[] { 3072, 48 * 1024 + delta } };
+        yield return new object[] { new[] { 1, 1024 * 1024 - 1 } };
     }
 
     [Theory]

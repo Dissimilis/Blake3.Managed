@@ -3,15 +3,11 @@ using Blake3.Managed;
 namespace Blake3.Managed.Tests;
 
 /// <summary>
-/// Extended output is produced by three different pieces of code stitched together: a scalar
-/// prefix when the seek lands mid-block, whole 512-byte batches from the eight-lane AVX2 kernel,
-/// then -- since 2026-09-19 -- one more eight-lane batch whose 2..7 block prefix is kept, and a
-/// scalar loop for anything still left. Every seam between those is a place for an off-by-one in
-/// a block index or an output counter, and a wrong block index still yields plausible-looking
-/// random bytes.
+/// A seek can use a slice of one SIMD batch or combine a scalar prefix, whole batches
+/// and a tail. Check the boundaries between those paths for output counter errors.
 ///
 /// The invariant used throughout: XOF output is one deterministic byte stream, so any read must
-/// equal the corresponding window of a single long read. That makes a 1 KiB reference the oracle
+/// equal the corresponding window of a single long read. That makes a 4 KiB reference the oracle
 /// for every shorter read and every seek into it, with no hard-coded digests.
 /// </summary>
 public class XofPartialBatchTests
@@ -88,9 +84,7 @@ public class XofPartialBatchTests
     }
 
     /// <summary>
-    /// A seek prefix is handled by scalar code and the batch that follows it starts from a
-    /// non-zero block counter. That composition is where a block-index error would hide, because
-    /// at seek zero the counter happens to match the array offset.
+    /// Non-zero block counters separate the output block index from the array offset.
     /// </summary>
     [Theory]
     [InlineData(0)]
@@ -117,6 +111,35 @@ public class XofPartialBatchTests
             hasher.Finalize((ulong)seek, actual);
 
             Assert.Equal(reference.AsSpan(seek, length).ToArray(), actual);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(32)]
+    [InlineData(63)]
+    public void SeekWindowCrossesLowCounterRollover(int skip)
+    {
+        Check(Hasher.New());
+        Check(Hasher.NewKeyed(HasherTests.MakeTestInput(32)));
+        Check(Hasher.NewDeriveKey("Blake3.Managed seek test"));
+
+        void Check(Hasher hasher)
+        {
+            using var owned = hasher;
+            const ulong start = (ulong)uint.MaxValue * 64;
+            owned.Update(HasherTests.MakeTestInput(3000));
+            var reference = new byte[2048];
+            owned.Finalize(start, reference);
+            foreach (int length in new[] { 127, 128, 129, 191, 192, 193, 512 - skip, 513 - skip, 1553 })
+            {
+                var actual = new byte[length + 2];
+                actual.AsSpan().Fill(0xA5);
+                owned.Finalize(start + (ulong)skip, actual.AsSpan(1, length));
+                Assert.Equal(0xA5, actual[0]);
+                Assert.Equal(reference.AsSpan(skip, length).ToArray(), actual[1..^1]);
+                Assert.Equal(0xA5, actual[^1]);
+            }
         }
     }
 

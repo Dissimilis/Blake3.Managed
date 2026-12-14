@@ -650,6 +650,15 @@ internal static class Blake3Core
             // Align a seek into the middle of a block before emitting complete SIMD batches.
             if (byteOffset != 0 && outputLen > 0)
             {
+                // At three blocks or more the suffix already needs an eight-lane batch.
+                // Include the first block in it when the whole window fits.
+                if (OutputManyAvx2.IsSupported && outputLen >= 3 * Blake3Constants.BlockLen
+                    && outputLen <= 512 - byteOffset)
+                {
+                    EmitPartialBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
                 CompressInPlace(InputCvSpan, BlockSpan, blockCounter, _blockLen,
                     _flags | Blake3Constants.Root, state);
                 int take = Math.Min(64 - byteOffset, outputLen);
@@ -719,6 +728,13 @@ internal static class Blake3Core
 
             if (byteOffset != 0 && outputLen > 0)
             {
+                // AVX-512VL makes the eight-lane kernel worthwhile even for a two-block read.
+                if (outputLen >= 2 * Blake3Constants.BlockLen && outputLen <= 512 - byteOffset)
+                {
+                    EmitPartialBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
                 CompressInPlace(InputCvSpan, BlockSpan, blockCounter, _blockLen,
                     _flags | Blake3Constants.Root, state);
                 int take = Math.Min(64 - byteOffset, outputLen);
@@ -939,17 +955,16 @@ internal static class Blake3Core
         }
 
         /// <summary>
-        /// Emits 2..7 root output blocks with one eight-lane batch, keeping the prefix the
-        /// caller asked for.
+        /// Emits one eight-lane batch and copies the requested window of its output.
         /// </summary>
         [SkipLocalsInit]
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void EmitPartialBatch(ulong blockCounter, Span<byte> destination)
+        private void EmitPartialBatch(ulong blockCounter, Span<byte> destination, int byteOffset = 0)
         {
             Span<byte> batch = stackalloc byte[512];
             OutputManyAvx2.HashOutput(InputCvSpan, BlockSpan, blockCounter, _blockLen,
                 _flags, batch);
-            batch.Slice(0, destination.Length).CopyTo(destination);
+            batch.Slice(byteOffset, destination.Length).CopyTo(destination);
         }
     }
 
@@ -1580,7 +1595,7 @@ internal static class Blake3Core
                     continue;
                 }
 
-                // AVX2 batches of 5..8 complete chunks. Inactive lanes reread valid input,
+                // AVX2 batches of up to eight complete chunks. Inactive lanes reread valid input,
                 // so remainders need neither padding nor a narrower second kernel.
                 if (HashManyAvx2.IsSupported && _chunkState.Len == 0 && remaining.Length >= Blake3Constants.ChunkLen * 5)
                 {
@@ -1591,6 +1606,14 @@ internal static class Blake3Core
                     // eight-chunk batch (8 KB Update).
                     int tail = remaining.Length - chunks * Blake3Constants.ChunkLen;
                     bool partialLane = chunks < 8 && tail > Blake3Constants.BlockLen;
+#if NET8_0_OR_GREATER
+                    // A full batch would preserve the misalignment for the entire write.
+                    // Stop at the next eight-chunk boundary so the next iteration can use
+                    // HashAlignedSubtree. With 48 chunks left, at least two 16-way batches
+                    // remain after reaching the next 16-chunk boundary.
+                    if (HashManyAvx512.IsSupported && remaining.Length >= 48 * Blake3Constants.ChunkLen)
+                        chunks = 8 - (int)(startCounter & 7);
+#endif
                     if (chunks == 8)
                         HashManyAvx2.HashMany(remaining, 8, KeySpan, startCounter, _flags, batchCvs);
                     else if (partialLane)
