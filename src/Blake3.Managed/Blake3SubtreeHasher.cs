@@ -22,32 +22,78 @@ public sealed class Blake3SubtreeHasher : IDisposable
 {
     private Blake3Core.HasherState _state;
     private readonly ulong _contextTag;
-    private readonly int _pieceIndex;
-    private readonly long _pieceSize;
+    private readonly Blake3Core.StateScope _scope;
     private readonly long _expectedLength;
     private long _length;
     private bool _finished;
     private bool _disposed;
 
     internal Blake3SubtreeHasher(ReadOnlySpan<uint> key, uint flags, ulong startChunk,
-        ulong contextTag, int pieceIndex, long pieceSize, long expectedLength)
+        ulong contextTag, int pieceIndex, long pieceSize, long expectedLength, long totalLength)
     {
         _state = new Blake3Core.HasherState(key, flags, startChunk);
         _contextTag = contextTag;
-        _pieceIndex = pieceIndex;
-        _pieceSize = pieceSize;
+        _scope = new Blake3Core.StateScope(pieceIndex, pieceSize, totalLength);
         _expectedLength = expectedLength;
     }
 
     /// <summary>
     /// The index of the piece this hasher is for.
     /// </summary>
-    public int PieceIndex => _pieceIndex;
+    public int PieceIndex => _scope.PieceIndex;
 
     /// <summary>
-    /// How many bytes have been fed so far.
+    /// Bytes processed since the start of this piece, including any restored prefix.
     /// </summary>
     public long Length => _length;
+
+    private long Limit => _expectedLength >= 0 ? _expectedLength : _scope.PieceSize;
+
+    /// <summary>Upper bound in bytes for a saved piece state.</summary>
+    public static int MaxStateSize => Blake3Core.HasherState.MaxStateSize;
+
+    /// <summary>
+    /// Saves this piece before <see cref="Finish"/>, without changing it. The result can
+    /// contain input bytes and key-derived material. Store it securely.
+    /// </summary>
+    /// <exception cref="InvalidOperationException"><see cref="Finish"/> has already been called.</exception>
+    /// <exception cref="ObjectDisposedException">The hasher has been disposed.</exception>
+    public byte[] SaveState()
+    {
+        EnsureActive();
+        return _state.SaveState(_scope);
+    }
+
+    /// <summary>Writes the saved state without changing the piece. Returns the bytes written.</summary>
+    /// <exception cref="ArgumentException">The destination is too short.</exception>
+    /// <exception cref="InvalidOperationException"><see cref="Finish"/> has already been called.</exception>
+    /// <exception cref="ObjectDisposedException">The hasher has been disposed.</exception>
+    public int SaveState(Span<byte> destination)
+    {
+        EnsureActive();
+        return _state.SaveState(destination, _scope);
+    }
+
+    /// <summary>
+    /// Restores a trusted checkpoint for this index, piece size, total length, mode and key.
+    /// Returns false without changing the piece on invalid or incompatible data.
+    /// A complete piece can be finished immediately after restore.
+    /// </summary>
+    /// <exception cref="InvalidOperationException"><see cref="Finish"/> has already been called.</exception>
+    /// <exception cref="ObjectDisposedException">The hasher has been disposed.</exception>
+    public bool TryRestoreState(ReadOnlySpan<byte> state)
+    {
+        EnsureActive();
+        if (!_state.TryRestoreState(state, _scope, Limit)) return false;
+        _length = _state.Length;
+        return true;
+    }
+
+    private void EnsureActive()
+    {
+        if (_disposed) ThrowDisposed();
+        if (_finished) ThrowFinished();
+    }
 
     /// <summary>
     /// Adds the next bytes of the piece. Call as often as needed, with fragments of any size.
@@ -57,14 +103,13 @@ public sealed class Blake3SubtreeHasher : IDisposable
     /// <exception cref="ObjectDisposedException">The hasher has been disposed.</exception>
     public void Update(ReadOnlySpan<byte> data)
     {
-        if (_disposed) ThrowDisposed();
-        if (_finished) ThrowFinished();
+        EnsureActive();
 
-        long limit = _expectedLength >= 0 ? _expectedLength : _pieceSize;
+        long limit = Limit;
         if (data.Length > limit - _length)
         {
             throw new ArgumentException(
-                $"Piece {_pieceIndex} is {limit} bytes, but {_length + data.Length} were given in total.",
+                $"Piece {PieceIndex} is {limit} bytes, but {_length + data.Length} were given in total.",
                 nameof(data));
         }
 
@@ -83,8 +128,7 @@ public sealed class Blake3SubtreeHasher : IDisposable
     /// <exception cref="ObjectDisposedException">The hasher has been disposed.</exception>
     public Blake3Subtree Finish()
     {
-        if (_disposed) ThrowDisposed();
-        if (_finished) ThrowFinished();
+        EnsureActive();
 
         if (_length == 0)
         {
@@ -95,12 +139,12 @@ public sealed class Blake3SubtreeHasher : IDisposable
         if (_expectedLength >= 0 && _length != _expectedLength)
         {
             throw new InvalidOperationException(
-                $"Piece {_pieceIndex} must be {_expectedLength} bytes, but only {_length} were given.");
+                $"Piece {PieceIndex} must be {_expectedLength} bytes, but only {_length} were given.");
         }
 
         _finished = true;
         var output = _state.Finalize();
-        return new Blake3Subtree(output, _contextTag, _pieceIndex, _length);
+        return new Blake3Subtree(output, _contextTag, PieceIndex, _length);
     }
 
     /// <summary>

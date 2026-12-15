@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 
 namespace Blake3.Managed.Internal;
 
-internal static class Blake3Core
+internal static partial class Blake3Core
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void CompressInPlace(ReadOnlySpan<uint> cv, ReadOnlySpan<uint> block,
@@ -394,7 +394,7 @@ internal static class Blake3Core
         }
     }
 
-    internal struct ChunkState
+    internal partial struct ChunkState
     {
         private unsafe fixed uint _cv[8];
         internal readonly ulong ChunkCounter;
@@ -1132,7 +1132,7 @@ internal static class Blake3Core
         }
     }
 
-    internal struct HasherState
+    internal partial struct HasherState
     {
         private unsafe fixed uint _key[8];
         private unsafe fixed uint _cvStack[Blake3Constants.MaxDepth * 8];

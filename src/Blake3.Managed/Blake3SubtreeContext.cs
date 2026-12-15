@@ -368,7 +368,7 @@ public sealed unsafe class Blake3SubtreeContext : IDisposable
 
         ulong chunkCounter = ChunkCounter(pieceIndex);
         return new Blake3SubtreeHasher(_key, _flags, chunkCounter, _contextTag, pieceIndex,
-            _pieceSize, expectedLength);
+            _pieceSize, expectedLength, _hasTotalLength ? _totalLength : -1);
     }
 
     /// <summary>

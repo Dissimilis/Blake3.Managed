@@ -354,6 +354,53 @@ public unsafe struct Hasher : IDisposable
         _state.Reset();
     }
 
+    /// <summary>Bytes processed since creation or reset, including any restored prefix.</summary>
+    /// <exception cref="OverflowException">The byte count exceeds <see cref="long.MaxValue"/>.</exception>
+    public long Length
+    {
+        get
+        {
+            if (!_initialized) ThrowNotInitialized();
+            return _state.Length;
+        }
+    }
+
+    /// <summary>Upper bound in bytes for a saved hasher state.</summary>
+    public static int MaxStateSize => Blake3Core.HasherState.MaxStateSize;
+
+    /// <summary>
+    /// Saves a portable checkpoint without changing the hasher. The result can contain
+    /// input bytes and key-derived material. Store it securely.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The hasher is uninitialized or disposed.</exception>
+    /// <exception cref="OverflowException">The byte count exceeds <see cref="long.MaxValue"/>.</exception>
+    public byte[] SaveState()
+    {
+        if (!_initialized) ThrowNotInitialized();
+        return _state.SaveState(default);
+    }
+
+    /// <summary>Writes the saved state without changing the hasher. Returns the bytes written.</summary>
+    /// <exception cref="ArgumentException">The destination is too short.</exception>
+    /// <exception cref="InvalidOperationException">The hasher is uninitialized or disposed.</exception>
+    /// <exception cref="OverflowException">The byte count exceeds <see cref="long.MaxValue"/>.</exception>
+    public int SaveState(Span<byte> destination)
+    {
+        if (!_initialized) ThrowNotInitialized();
+        return _state.SaveState(destination, default);
+    }
+
+    /// <summary>
+    /// Restores a trusted checkpoint made in the same mode with the same key or derivation
+    /// context. Returns false without changing the hasher on invalid or incompatible data.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The hasher is uninitialized or disposed.</exception>
+    public bool TryRestoreState(ReadOnlySpan<byte> state)
+    {
+        if (!_initialized) ThrowNotInitialized();
+        return _state.TryRestoreState(state, default, long.MaxValue);
+    }
+
     /// <summary>
     /// Add input bytes to the hash state. You can call this any number of times.
     /// </summary>

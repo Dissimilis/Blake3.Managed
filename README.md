@@ -152,6 +152,28 @@ pieces[pieceIndex] = pieceHasher.Finish();
 
 `CreateKeyed` and `CreateDeriveKey` give the same split hashing in the keyed and key-derivation modes.
 
+### Saving and resuming a hash
+
+`Hasher` and `Blake3SubtreeHasher` can save a checkpoint at any byte offset. `SaveState()` returns a new byte array and leaves the hasher ready for more input. To reuse a buffer, allocate `MaxStateSize` bytes, call `int written = hasher.SaveState(buffer)`, and keep only `buffer.AsSpan(0, written)`.
+
+For example, a downloader can save `piece.SaveState()` alongside its resume data. On restart, recreate the context and open a fresh hasher for that piece.
+
+```csharp
+using var ctx = Blake3SubtreeContext.Create(pieceSize, totalLength);
+using var piece = ctx.CreateSubtreeHasher(pieceIndex);
+long nextOffset = ctx.GetPieceOffset(pieceIndex);
+if (piece.TryRestoreState(savedState))
+    nextOffset += piece.Length;
+// Feed the remaining bytes from nextOffset, if any.
+pieces[pieceIndex] = piece.Finish();
+```
+
+`Length` counts bytes from the start of the piece, or the start of the input for a regular `Hasher`. Save completed pieces before calling `Finish()`. After restoring a complete piece, call `Finish()` immediately. Calls on one instance can move between threads if you synchronize them, including saves and updates.
+
+The versioned, little-endian format works across CPU implementations. Restore requires the same mode and key or derivation context. Pieces also require the same index, piece size and total length (including whether it was known). `TryRestoreState` replaces the current state on success and returns `false` without changing it if validation fails.
+
+**Keep checkpoints private and restore only trusted data.** They omit the raw key but can contain up to 64 bytes of input and sensitive intermediate values. Protect keyed checkpoints as carefully as the key itself. The integrity check detects corruption. It cannot tell whether the file has changed or whether the checkpoint is stale. Verify the file identity and durable byte count against your resume data before continuing.
+
 ## Threading and lifetime
 
 `Hasher.Hash` and `Hasher.HashKeyed` are static and safe to call from any number of threads at once. A single `Hasher`, `Blake3Stream` or `Blake3HashAlgorithm` instance is not thread-safe; use one per thread. `Blake3SubtreeContext` is the exception: it exists to be shared, and its pieces can be hashed concurrently and in any order.
