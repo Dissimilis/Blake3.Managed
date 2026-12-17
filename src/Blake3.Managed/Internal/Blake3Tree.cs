@@ -131,6 +131,9 @@ internal static class Blake3Tree
     /// </summary>
     internal static int FanOutSlots => s_fanOutSlots;
 
+    /// <summary>Slot count above <see cref="LoadGatedLength"/>, shared with <c>UpdateWithJoin</c>.</summary>
+    internal static int LargeFanOutSlots => s_largeFanOutSlots;
+
     /// <summary>Registers a mid-size hash and returns how many others were already in flight.</summary>
     internal static int EnterMidSize() => Interlocked.Increment(ref s_midSizeInFlight) - 1;
 
@@ -273,12 +276,16 @@ internal static class Blake3Tree
         int tailBytes = input.Length - fullUnits * unitBytes;
         int units = fullUnits + (tailBytes > 0 ? 1 : 0);
 
-        var cvBuffer = ArrayPool<uint>.Shared.Rent(units * 8);
+        uint[]? rented = units > 64 ? ArrayPool<uint>.Shared.Rent(units * 8) : null;
+        Span<uint> stackCvs = rented is null ? stackalloc uint[64 * 8] : default;
+        Span<uint> cvSpan = rented is not null
+            ? rented.AsSpan(0, units * 8)
+            : stackCvs.Slice(0, units * 8);
         try
         {
             fixed (byte* inputPtr = input)
             fixed (uint* keyPtr = key)
-            fixed (uint* cvPtr = cvBuffer)
+            fixed (uint* cvPtr = cvSpan)
             {
                 var job = new SubtreeJob(units)
                 {
@@ -298,17 +305,24 @@ internal static class Blake3Tree
             // Fold the unit chaining values left to right, carrying an odd one up unchanged. That
             // pairing reproduces BLAKE3's canonical tree for any number of units, and stopping at
             // two leaves exactly the root's children so the final parent can carry ROOT.
-            Span<uint> cvs = cvBuffer.AsSpan(0, units * 8);
-            Span<uint> scratch = stackalloc uint[16 * 8];
+            Span<uint> scratch = stackalloc uint[32 * 8];
 
             int numCvs = units;
             while (numCvs > 2)
             {
-                numCvs = CompressParentsGeneral(cvs, numCvs, key, flags, scratch, cvs);
+                numCvs = CompressParentsGeneral(cvSpan, numCvs, key, flags, scratch, cvSpan);
+            }
+
+            if (output.Length == 32 && BitConverter.IsLittleEndian)
+            {
+                Blake3Core.CompressCv(key, cvSpan.Slice(0, 16), 0, Blake3Constants.BlockLen,
+                    flags | Blake3Constants.Parent | Blake3Constants.Root,
+                    MemoryMarshal.Cast<byte, uint>(output));
+                return;
             }
 
             Span<uint> parentBlock = stackalloc uint[16];
-            cvs.Slice(0, 16).CopyTo(parentBlock);
+            cvSpan.Slice(0, 16).CopyTo(parentBlock);
 
             var rootOutput = new Blake3Core.Output();
             rootOutput.Init(key, parentBlock, 0, Blake3Constants.BlockLen,
@@ -317,7 +331,10 @@ internal static class Blake3Tree
         }
         finally
         {
-            ArrayPool<uint>.Shared.Return(cvBuffer);
+            if (rented is not null)
+            {
+                ArrayPool<uint>.Shared.Return(rented);
+            }
         }
     }
 
@@ -411,14 +428,20 @@ internal static class Blake3Tree
     /// </remarks>
     internal abstract class FlatJob : IThreadPoolWorkItem
     {
-        private readonly int _items;
-        private int _next;
-        private int _done;
-        private Exception? _exception;
+        // Explicit layout guarantees Next (claimed by every worker) and Done/Waiting
+        // (updated on completion / polled by WaitAll) live on separate 64-byte cache lines;
+        // LayoutKind.Auto on a class reorders loose padding fields before int fields.
+        [StructLayout(LayoutKind.Explicit, Size = 128)]
+        private struct JobCounters
+        {
+            [FieldOffset(0)] public int Next;
+            [FieldOffset(64)] public int Done;
+            [FieldOffset(68)] public int Waiting;
+        }
 
-        // Allocated before any worker is queued: a failed allocation afterwards would leave
-        // workers holding pointers whose owner has already unwound.
-        private readonly ManualResetEventSlim _event = new(false);
+        private readonly int _items;
+        private JobCounters _counters;
+        private Exception? _exception;
 
         protected FlatJob(int items)
         {
@@ -464,7 +487,7 @@ internal static class Blake3Tree
             int completed = 0;
             while (true)
             {
-                int i = Interlocked.Increment(ref _next) - 1;
+                int i = Interlocked.Increment(ref _counters.Next) - 1;
                 if (i >= _items) break;
 
                 try
@@ -481,14 +504,20 @@ internal static class Blake3Tree
                 completed++;
             }
 
-            if (completed > 0 && Interlocked.Add(ref _done, completed) == _items)
+            if (completed > 0 && Interlocked.Add(ref _counters.Done, completed) == _items)
             {
-                _event.Set();
+                if (Volatile.Read(ref _counters.Waiting) != 0)
+                {
+                    lock (this)
+                    {
+                        Monitor.PulseAll(this);
+                    }
+                }
             }
         }
 
         /// <remarks>
-        /// An interrupt must not cut the wait short. `ManualResetEventSlim.Wait` throws
+        /// An interrupt must not cut the wait short. `Monitor.Wait` throws
         /// `ThreadInterruptedException` if the waiting thread is interrupted, and letting that
         /// escape would unwind the caller out of its `fixed` block and release the pooled CV
         /// buffer while a worker is still reading both -- the one way the drain guarantee could
@@ -496,38 +525,51 @@ internal static class Blake3Tree
         /// resumed, and the request is re-armed on the way out, which leaves the caller's own
         /// interrupt semantics intact without abandoning the workers.
         ///
-        /// The cost is that the interrupt surfaces at whatever the thread blocks on next, rather
-        /// than here. That is the right trade for a hash -- a deferred interrupt is a scheduling
-        /// surprise, an abandoned worker is a use-after-free -- but it does mean a caller cannot
-        /// use `Thread.Interrupt` to cancel a hash promptly. There is no cancellation API, and
-        /// this is not one.
+        /// Using the object's monitor only on the slow path after spinning avoids allocating a
+        /// <see cref="ManualResetEventSlim"/> on every parallel call.
         /// </remarks>
         private void WaitAll()
         {
             bool interrupted = false;
             try
             {
+                // Spin through a ~35-step hybrid spin (matching ManualResetEventSlim's default
+                // spin budget) before falling back to Monitor.Wait. Sub-100 us parallel jobs
+                // finish well within this window and avoid kernel sleep/wake latency entirely.
                 var spinner = new SpinWait();
-                while (Volatile.Read(ref _done) < _items)
+                int spins = 0;
+                while (Volatile.Read(ref _counters.Done) < _items)
                 {
-                    if (spinner.NextSpinWillYield)
+                    if (spins >= 35)
                     {
-                        while (Volatile.Read(ref _done) < _items)
+                        Volatile.Write(ref _counters.Waiting, 1);
+                        try
                         {
-                            try
+                            lock (this)
                             {
-                                _event.Wait();
-                            }
-                            catch (ThreadInterruptedException)
-                            {
-                                interrupted = true;
+                                while (Volatile.Read(ref _counters.Done) < _items)
+                                {
+                                    Monitor.Wait(this);
+                                }
                             }
                         }
-
-                        return;
+                        catch (ThreadInterruptedException)
+                        {
+                            interrupted = true;
+                        }
                     }
-
-                    spinner.SpinOnce();
+                    else
+                    {
+                        try
+                        {
+                            spinner.SpinOnce(sleep1Threshold: -1);
+                        }
+                        catch (ThreadInterruptedException)
+                        {
+                            interrupted = true;
+                        }
+                        spins++;
+                    }
                 }
             }
             finally
@@ -578,6 +620,16 @@ internal static class Blake3Tree
 
         if (HashManyAvx2.IsSupported)
         {
+#if NET8_0_OR_GREATER
+            if (HashManyAvx512.IsSupported)
+            {
+                for (; p + 16 <= numParents; p += 16)
+                {
+                    HashManyAvx512.HashParents16(cvs.Slice(p * 16, 256), key, parentFlags,
+                        outCvs.Slice(p * 8, 128));
+                }
+            }
+#endif
             for (; p + 8 <= numParents; p += 8)
             {
                 // Copy the children out first: output overlaps input when folding in place.
@@ -592,6 +644,13 @@ internal static class Blake3Tree
                 cvs.Slice(p * 16, 64).CopyTo(scratch);
                 HashManyNeon.HashParents4(scratch, key, parentFlags, outCvs.Slice(p * 8, 32));
             }
+        }
+
+        if (HashTwoAvx2.IsSupported && numParents - p == 2)
+        {
+            cvs.Slice(p * 16, 32).CopyTo(scratch);
+            HashTwoAvx2.HashParents2(scratch.Slice(0, 32), key, parentFlags, outCvs.Slice(p * 8, 16));
+            p = numParents;
         }
 
         for (; p < numParents; p++)
@@ -749,20 +808,30 @@ internal static class Blake3Tree
         ulong chunkCounter, uint flags, Span<uint> outCvs, bool interleaveFullBatches = false)
     {
 #if NET8_0_OR_GREATER
-        if (HashManyAvx512.IsSupported && input.Length == 16 * Blake3Constants.ChunkLen)
+        if (HashManyAvx512.IsSupported)
         {
-            return CompressSubtree16(input, key, chunkCounter, flags, outCvs);
-        }
+            if (input.Length == 16 * Blake3Constants.ChunkLen)
+            {
+                return CompressSubtree16(input, key, chunkCounter, flags, outCvs);
+            }
 
-        // 12..15 chunks (the last may be partial) in one sixteen-lane pass instead of an
-        // eight-chunk pass and a second one for the rest. The chunk CVs come out in the same
-        // order, so the parent reduction below them is unchanged. Below twelve chunks the two
-        // narrower passes measured faster (Zen 4, 2026-10-08: 9-10 chunks 2-4% slower this way,
-        // 14-15 chunks 10% faster).
-        if (HashManyAvx512.IsSupported && input.Length > 11 * Blake3Constants.ChunkLen
-            && input.Length < 16 * Blake3Constants.ChunkLen)
-        {
-            return CompressSubtreeRagged16(input, key, chunkCounter, flags, outCvs);
+            if (input.Length == 32 * Blake3Constants.ChunkLen
+                || input.Length == 64 * Blake3Constants.ChunkLen
+                || input.Length == 128 * Blake3Constants.ChunkLen)
+            {
+                return CompressSubtreeMulti16(input, key, chunkCounter, flags, outCvs);
+            }
+
+            // 12..15 chunks (the last may be partial) in one sixteen-lane pass instead of an
+            // eight-chunk pass and a second one for the rest. The chunk CVs come out in the same
+            // order, so the parent reduction below them is unchanged. Below twelve chunks the two
+            // narrower passes measured faster (Zen 4, 2026-10-08: 9-10 chunks 2-4% slower this way,
+            // 14-15 chunks 10% faster).
+            if (input.Length > 11 * Blake3Constants.ChunkLen
+                && input.Length < 16 * Blake3Constants.ChunkLen)
+            {
+                return CompressSubtreeRagged16(input, key, chunkCounter, flags, outCvs);
+            }
         }
 #endif
         // Floor of 2: with a scalar-only kernel the leaf case would return a single CV, and a
@@ -809,6 +878,48 @@ internal static class Blake3Tree
         HashManyAvx512.HashMany16(input, key, chunkCounter, flags, children);
         return CompressParents(children, 16, key, flags, outCvs);
     }
+
+    /// <summary>
+    /// Flat AVX-512 reduction for 32-, 64-, or 128-chunk power-of-two subtrees: hashes 16-chunk
+    /// groups in a flat loop (preserving cross-group prefetching), reduces pairs 16-way with
+    /// <see cref="HashManyAvx512.HashParents16"/> down to 16 CVs, and compresses the final 8
+    /// parents into <paramref name="outCvs"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int CompressSubtreeMulti16(ReadOnlySpan<byte> input, ReadOnlySpan<uint> key,
+        ulong chunkCounter, uint flags, Span<uint> outCvs)
+    {
+        const int chunkLen = Blake3Constants.ChunkLen;
+        int chunks = input.Length / chunkLen;
+        int groups = chunks / 16;
+        Span<uint> cvsBuf = stackalloc uint[128 * 8];
+        Span<uint> cvs = cvsBuf.Slice(0, chunks * 8);
+
+        for (int g = 0; g < groups; g++)
+        {
+            // Pass the remaining tail so HashMany16 sees chunks.Length >= 32 KiB and prefetches
+            // the opening blocks of group g + 1 while finishing group g.
+            HashManyAvx512.HashMany16(input.Slice(g * 16 * chunkLen), key,
+                chunkCounter + (ulong)(g * 16), flags, cvs.Slice(g * 128, 128));
+        }
+
+        uint parentFlags = flags | Blake3Constants.Parent;
+        int numCvs = chunks;
+        while (numCvs > 16)
+        {
+            int numParents = numCvs >> 1;
+            for (int p = 0; p < numParents; p += 16)
+            {
+                HashManyAvx512.HashParents16(cvs.Slice(p * 16, 256), key, parentFlags,
+                    cvs.Slice(p * 8, 128));
+            }
+            numCvs = numParents;
+        }
+
+        HashManyAvx2.HashParents8(cvs.Slice(0, 128), key, parentFlags, outCvs.Slice(0, 64));
+        return 8;
+    }
 #endif
 
 #if NET8_0_OR_GREATER
@@ -853,10 +964,10 @@ internal static class Blake3Tree
         while (remaining.Length >= chunkLen * 8 && HashManyAvx2.IsSupported)
         {
             if (interleaveFullBatches)
-                HashManyAvx2.HashManySerial(remaining.Slice(0, chunkLen * 8), key, counter, flags,
+                HashManyAvx2.HashManySerial(remaining, key, counter, flags,
                     cvs.Slice(n * 8, 64));
             else
-                HashManyAvx2.HashMany(remaining.Slice(0, chunkLen * 8), 8, key, counter, flags,
+                HashManyAvx2.HashMany(remaining, 8, key, counter, flags,
                     cvs.Slice(n * 8, 64));
             remaining = remaining.Slice(chunkLen * 8);
             counter += 8;

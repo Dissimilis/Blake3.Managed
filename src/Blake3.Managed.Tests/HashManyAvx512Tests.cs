@@ -75,5 +75,40 @@ public class HashManyAvx512Tests
         keyedSplit.Update(input.AsSpan(length / 2));
         Assert.Equal(keyedWhole.Finalize(), keyedSplit.Finalize());
     }
+
+    [Fact]
+    public void HashParents16MatchesScalarAndSupportsInPlaceAliasing()
+    {
+        if (!HashManyAvx512.IsSupported) return;
+        byte[] raw = new byte[16 * 64];
+        new Random(512).NextBytes(raw);
+        uint[] parentBlocks = MemoryMarshal.Cast<byte, uint>(raw).ToArray();
+        uint[] key = MemoryMarshal.Cast<byte, uint>(HasherTests.MakeTestInput(32)).ToArray();
+
+        foreach (uint flags in new[]
+                 {
+                     Blake3Constants.Parent,
+                     Blake3Constants.Parent | Blake3Constants.KeyedHash,
+                     Blake3Constants.Parent | Blake3Constants.DeriveKeyMaterial,
+                 })
+        {
+            uint[] expected = new uint[16 * 8];
+            for (int p = 0; p < 16; p++)
+            {
+                Blake3Core.CompressCv(key, parentBlocks.AsSpan(p * 16, 16), 0,
+                    Blake3Constants.BlockLen, flags, expected.AsSpan(p * 8, 8));
+            }
+
+            uint[] guarded = Enumerable.Repeat(0xDEADBEEFu, 16 * 8 + 2).ToArray();
+            HashManyAvx512.HashParents16(parentBlocks, key, flags, guarded.AsSpan(1, 16 * 8));
+            Assert.Equal(expected, guarded.AsSpan(1, 16 * 8).ToArray());
+            Assert.Equal(0xDEADBEEFu, guarded[0]);
+            Assert.Equal(0xDEADBEEFu, guarded[^1]);
+
+            uint[] inPlace = (uint[])parentBlocks.Clone();
+            HashManyAvx512.HashParents16(inPlace, key, flags, inPlace.AsSpan(0, 16 * 8));
+            Assert.Equal(expected, inPlace.AsSpan(0, 16 * 8).ToArray());
+        }
+    }
 }
 

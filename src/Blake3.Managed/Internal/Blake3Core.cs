@@ -44,7 +44,13 @@ internal static partial class Blake3Core
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void HashChunkCv(ReadOnlySpan<uint> key, ReadOnlySpan<byte> chunk, ulong chunkCounter, uint flags, Span<uint> cv)
     {
-        if (!CompressSse41.IsSupported && BitConverter.IsLittleEndian)
+        if (CompressSse41.IsSupported)
+        {
+            CompressSse41.HashChunkCv(key, chunk.Slice(0, Blake3Constants.ChunkLen), chunkCounter, flags, cv);
+            return;
+        }
+
+        if (BitConverter.IsLittleEndian)
         {
             CompressScalar.HashChunk(key, chunkCounter, flags, false, chunk.Slice(0, Blake3Constants.ChunkLen), cv);
             return;
@@ -197,7 +203,14 @@ internal static partial class Blake3Core
         ref byte s = ref MemoryMarshal.GetReference(src);
         ref byte d = ref MemoryMarshal.GetReference(dst);
 
-        if (n >= 32)
+        if (n == 64)
+        {
+            Unsafe.WriteUnaligned(ref d, Unsafe.ReadUnaligned<Vector128<byte>>(ref s));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 16), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref s, 16)));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 32), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref s, 32)));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 48), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref s, 48)));
+        }
+        else if (n >= 32)
         {
             Unsafe.WriteUnaligned(ref d, Unsafe.ReadUnaligned<Vector128<byte>>(ref s));
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 16), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref s, 16)));
@@ -275,6 +288,15 @@ internal static partial class Blake3Core
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void HashOneChunk(ReadOnlySpan<uint> key, ulong chunkCounter, uint flags, Span<byte> output, ReadOnlySpan<byte> input)
     {
+        if (input.Length <= Blake3Constants.BlockLen && output.Length == Blake3Constants.BlockLen
+            && BitConverter.IsLittleEndian && CompressSse41.IsSupported)
+        {
+            CompressSse41.CompressPartialBlockRoot64(key, input, chunkCounter,
+                flags | Blake3Constants.ChunkStart | Blake3Constants.ChunkEnd | Blake3Constants.Root,
+                MemoryMarshal.Cast<byte, uint>(output));
+            return;
+        }
+
         Span<uint> cv = stackalloc uint[8];
         key[..8].CopyTo(cv);
 
@@ -321,19 +343,40 @@ internal static partial class Blake3Core
     /// <summary>
     /// Reduces <paramref name="numCvs"/> chaining values (a power of two, stored
     /// contiguously in <paramref name="cvs"/>) to a single CV at cvs[0..8] by hashing
-    /// parent nodes level by level, 8 parents at a time with AVX2 where possible.
+    /// parent nodes level by level, 16/8/2 parents at a time where possible.
     /// </summary>
     [SkipLocalsInit]
     internal static void ReduceCvs(Span<uint> cvs, int numCvs, ReadOnlySpan<uint> key, uint flags)
+        => ReduceCvsTo(cvs, numCvs, 1, key, flags);
+
+    /// <summary>
+    /// Reduces <paramref name="numCvs"/> chaining values (a power of two >= 2) down to two CVs
+    /// at <c>cvs[0..8]</c> (left half) and <c>cvs[8..16]</c> (right half).
+    /// </summary>
+    [SkipLocalsInit]
+    internal static void ReduceCvsToTwo(Span<uint> cvs, int numCvs, ReadOnlySpan<uint> key, uint flags)
+        => ReduceCvsTo(cvs, numCvs, 2, key, flags);
+
+    [SkipLocalsInit]
+    private static void ReduceCvsTo(Span<uint> cvs, int numCvs, int targetCvs, ReadOnlySpan<uint> key, uint flags)
     {
         uint parentFlags = flags | Blake3Constants.Parent;
         Span<uint> block = stackalloc uint[16];
-        while (numCvs > 1)
+        while (numCvs > targetCvs)
         {
             int numParents = numCvs >> 1;
             int p = 0;
             if (HashManyAvx2.IsSupported)
             {
+#if NET8_0_OR_GREATER
+                if (HashManyAvx512.IsSupported)
+                {
+                    for (; p + 16 <= numParents; p += 16)
+                    {
+                        HashParentsInPlaceAvx512(cvs, p, key, parentFlags);
+                    }
+                }
+#endif
                 for (; p + 8 <= numParents; p += 8)
                 {
                     HashParentsInPlace(cvs, p, key, parentFlags);
@@ -346,6 +389,13 @@ internal static partial class Blake3Core
                 {
                     HashParentsInPlace(cvs, p, key, parentFlags);
                     p = numParents;
+                }
+                else
+                {
+                    for (; p + 2 <= numParents; p += 2)
+                    {
+                        HashTwoAvx2.HashParents2(cvs.Slice(p * 16, 32), key, parentFlags, cvs.Slice(p * 8, 16));
+                    }
                 }
             }
             else if (HashManyNeon.IsSupported)
@@ -364,6 +414,14 @@ internal static partial class Blake3Core
             numCvs = numParents;
         }
     }
+
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void HashParentsInPlaceAvx512(Span<uint> cvs, int p, ReadOnlySpan<uint> key, uint parentFlags)
+    {
+        HashManyAvx512.HashParents16(cvs.Slice(p * 16, 256), key, parentFlags, cvs.Slice(p * 8, 128));
+    }
+#endif
 
     // Non-inlined wrapper so ReduceCvs itself stays small; keeps the AVX2 codegen isolated.
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -397,7 +455,7 @@ internal static partial class Blake3Core
     internal partial struct ChunkState
     {
         private unsafe fixed uint _cv[8];
-        internal readonly ulong ChunkCounter;
+        internal ulong ChunkCounter;
         private unsafe fixed byte _block[Blake3Constants.BlockLen];
         private byte _blockLen;
         private byte _blocksCompressed;
@@ -406,11 +464,35 @@ internal static partial class Blake3Core
         [SkipLocalsInit]
         public ChunkState(ReadOnlySpan<uint> key, ulong chunkCounter, uint flags)
         {
-            key.Slice(0, 8).CopyTo(CvSpan);
+            Initialize(key, chunkCounter, flags);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Initialize(ReadOnlySpan<uint> key, ulong chunkCounter, uint flags)
+        {
+            ref uint src = ref MemoryMarshal.GetReference(key);
+            ref uint dst = ref MemoryMarshal.GetReference(CvSpan);
+            Unsafe.WriteUnaligned(ref Unsafe.As<uint, byte>(ref dst),
+                Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.As<uint, byte>(ref src)));
+            Unsafe.WriteUnaligned(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref dst, 4)),
+                Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref src, 4))));
             ChunkCounter = chunkCounter;
             _blockLen = 0;
             _blocksCompressed = 0;
             _flags = flags;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Clear()
+        {
+            ref byte cv = ref Unsafe.As<uint, byte>(ref MemoryMarshal.GetReference(CvSpan));
+            Unsafe.WriteUnaligned(ref cv, default(Vector128<byte>));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref cv, 16), default(Vector128<byte>));
+            ZeroBlock(BlockSpan);
+            ChunkCounter = 0;
+            _blockLen = 0;
+            _blocksCompressed = 0;
+            _flags = 0;
         }
 
         public int Len => Blake3Constants.BlockLen * _blocksCompressed + _blockLen;
@@ -486,9 +568,9 @@ internal static partial class Blake3Core
 
                 int want = Blake3Constants.BlockLen - _blockLen;
                 int take = Math.Min(want, remaining.Length);
-                if (_blockLen == 0 && take < Blake3Constants.BlockLen)
+                if (_blockLen == 0)
                 {
-                    // The usual short write into an empty block: inline stores rather than an
+                    // Short or full-block write into an empty block: inline stores rather than an
                     // out-of-line Memmove call.
                     CopyUpTo64(remaining.Slice(0, take), BlockSpan);
                 }
@@ -526,6 +608,24 @@ internal static partial class Blake3Core
                 BlockSpan.Slice(_blockLen).Clear();
 
             CompressCv(CvSpan, MemoryMarshal.Cast<byte, uint>(BlockSpan), ChunkCounter,
+                _blockLen, flags, MemoryMarshal.Cast<byte, uint>(output));
+        }
+
+        [SkipLocalsInit]
+        public void RootBytes64(Span<byte> output)
+        {
+            uint flags = _flags | StartFlag | Blake3Constants.ChunkEnd | Blake3Constants.Root;
+            if (CompressSse41.IsSupported)
+            {
+                CompressSse41.CompressPartialBlockRoot64(CvSpan, BlockSpan.Slice(0, _blockLen),
+                    ChunkCounter, flags, MemoryMarshal.Cast<byte, uint>(output));
+                return;
+            }
+
+            if (_blockLen < Blake3Constants.BlockLen)
+                BlockSpan.Slice(_blockLen).Clear();
+
+            CompressInPlace(CvSpan, MemoryMarshal.Cast<byte, uint>(BlockSpan), ChunkCounter,
                 _blockLen, flags, MemoryMarshal.Cast<byte, uint>(output));
         }
 
@@ -650,6 +750,18 @@ internal static partial class Blake3Core
             // Align a seek into the middle of a block before emitting complete SIMD batches.
             if (byteOffset != 0 && outputLen > 0)
             {
+                if (HashTwoAvx2.IsSupported && outputLen > 64 - byteOffset && outputLen <= 128 - byteOffset)
+                {
+                    EmitTwoBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
+                if (HashFourAvx2.IsSupported && outputLen > 128 - byteOffset && outputLen <= 256 - byteOffset)
+                {
+                    EmitFourBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
                 // At three blocks or more the suffix already needs an eight-lane batch.
                 // Include the first block in it when the whole window fits.
                 if (OutputManyAvx2.IsSupported && outputLen >= 3 * Blake3Constants.BlockLen
@@ -676,22 +788,31 @@ internal static partial class Blake3Core
                 blockCounter += (ulong)(batchBytes / 64);
             }
 
-            // 64 bytes short of a full batch, but more than one block left: run the same
-            // eight-lane kernel once into a scratch buffer and keep the prefix. The lanes
-            // differ only in the output counter, so a batch costs one compression's worth of
-            // latency whatever the block count, while the scalar loop below pays one
-            // compression per block. Two blocks is the break-even point -- a single leftover
-            // block is cheaper compressed directly than through a wasted eight-lane batch.
-            //
-            // Out of line, because the 512-byte scratch buffer would otherwise sit in this
-            // method's frame on every call, including the large-output path that never reaches
-            // this branch. Keeping it here measured 0.3% slower at 8 KB and 128 KB of output.
-            if (OutputManyAvx2.IsSupported && outputLen - pos >= 2 * Blake3Constants.BlockLen)
+            int tailRem = outputLen - pos;
+            if (OutputManyAvx2.IsSupported && tailRem > Blake3Constants.BlockLen)
             {
-                int take = outputLen - pos;
-                EmitPartialBatch(blockCounter, output.Slice(pos, take));
-                pos += take;
-                blockCounter += (ulong)(take / Blake3Constants.BlockLen);
+                if (tailRem > 256)
+                {
+                    EmitPartialBatch(blockCounter, output.Slice(pos, tailRem));
+                    return;
+                }
+                if (tailRem == 256)
+                {
+                    HashFourAvx2.OutputFour(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, output.Slice(pos, 256));
+                    return;
+                }
+                if (tailRem > 128)
+                {
+                    EmitFourBatch(blockCounter, output.Slice(pos, tailRem));
+                    return;
+                }
+                if (tailRem == 128)
+                {
+                    HashTwoAvx2.OutputTwo(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, output.Slice(pos, 128));
+                    return;
+                }
+                EmitTwoBatch(blockCounter, output.Slice(pos, tailRem));
+                return;
             }
 
             while (pos < outputLen)
@@ -728,6 +849,18 @@ internal static partial class Blake3Core
 
             if (byteOffset != 0 && outputLen > 0)
             {
+                if (outputLen > 64 - byteOffset && outputLen <= 128 - byteOffset)
+                {
+                    EmitTwoBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
+                if (outputLen > 128 - byteOffset && outputLen <= 256 - byteOffset)
+                {
+                    EmitFourBatch(blockCounter, output, byteOffset);
+                    return;
+                }
+
                 // AVX-512VL makes the eight-lane kernel worthwhile even for a two-block read.
                 if (outputLen >= 2 * Blake3Constants.BlockLen && outputLen <= 512 - byteOffset)
                 {
@@ -760,11 +893,31 @@ internal static partial class Blake3Core
                 blockCounter += 8;
             }
 
-            if (outputLen - pos >= 2 * Blake3Constants.BlockLen)
+            int tailRem = outputLen - pos;
+            if (tailRem > Blake3Constants.BlockLen)
             {
-                int take = outputLen - pos;
-                EmitPartialBatch(blockCounter, output.Slice(pos, take));
-                pos += take;
+                if (tailRem > 256)
+                {
+                    EmitPartialBatch(blockCounter, output.Slice(pos, tailRem));
+                    return;
+                }
+                if (tailRem == 256)
+                {
+                    HashFourAvx2.OutputFour(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, output.Slice(pos, 256));
+                    return;
+                }
+                if (tailRem > 128)
+                {
+                    EmitFourBatch(blockCounter, output.Slice(pos, tailRem));
+                    return;
+                }
+                if (tailRem == 128)
+                {
+                    HashTwoAvx2.OutputTwo(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, output.Slice(pos, 128));
+                    return;
+                }
+                EmitTwoBatch(blockCounter, output.Slice(pos, tailRem));
+                return;
             }
 
             while (pos < outputLen)
@@ -966,6 +1119,24 @@ internal static partial class Blake3Core
                 _flags, batch);
             batch.Slice(byteOffset, destination.Length).CopyTo(destination);
         }
+
+        [SkipLocalsInit]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EmitTwoBatch(ulong blockCounter, Span<byte> destination, int byteOffset = 0)
+        {
+            Span<byte> batch = stackalloc byte[128];
+            HashTwoAvx2.OutputTwo(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, batch);
+            batch.Slice(byteOffset, destination.Length).CopyTo(destination);
+        }
+
+        [SkipLocalsInit]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EmitFourBatch(ulong blockCounter, Span<byte> destination, int byteOffset = 0)
+        {
+            Span<byte> batch = stackalloc byte[256];
+            HashFourAvx2.OutputFour(InputCvSpan, BlockSpan, blockCounter, _blockLen, _flags, batch);
+            batch.Slice(byteOffset, destination.Length).CopyTo(destination);
+        }
     }
 
     /// <summary>
@@ -977,19 +1148,19 @@ internal static partial class Blake3Core
     {
         private readonly byte* _input;
         private readonly uint* _key;
-        private readonly uint[] _cvBuffer;
+        private readonly uint* _cvPtr;
         private readonly ulong _startCounter;
         private readonly uint _flags;
         private readonly int _subtrees;
         private readonly int _subtreeChunks;
 
-        public JoinJob(int items, byte* input, uint* key, uint[] cvBuffer,
+        public JoinJob(int items, byte* input, uint* key, uint* cvPtr,
             ulong startCounter, uint flags, int subtrees, int subtreeChunks)
             : base(items)
         {
             _input = input;
             _key = key;
-            _cvBuffer = cvBuffer;
+            _cvPtr = cvPtr;
             _startCounter = startCounter;
             _flags = flags;
             _subtrees = subtrees;
@@ -1005,8 +1176,9 @@ internal static partial class Blake3Core
             const int chunkLen = Blake3Constants.ChunkLen;
             for (int b = 0; b < subtreeChunks / 16; b++)
             {
+                // Pass remaining subtree bytes so HashMany16 prefetches across 16-chunk groups.
                 HashManyAvx512.HashMany16(
-                    new ReadOnlySpan<byte>(subtreeBase + b * 16 * chunkLen, 16 * chunkLen),
+                    new ReadOnlySpan<byte>(subtreeBase + b * 16 * chunkLen, (subtreeChunks - b * 16) * chunkLen),
                     key, counter + (ulong)(b * 16), flags, cvs.Slice(b * 128, 128));
             }
         }
@@ -1038,29 +1210,23 @@ internal static partial class Blake3Core
 #endif
                 for (int b = 0; b < subtreeChunks / 8; b++)
                 {
-                    // The interleaved kernel, as the serial one-shot tree uses. A worker always
-                    // has whole eight-chunk batches, which is the shape interleaving was written
-                    // for; the reason it is not used everywhere is that the lone 5-8 chunk batch
-                    // in Update measured 6.6% slower with it, and that case does not arise here.
-                    // Measured 5.6% faster at 1 MB, five runs a side with no overlap between them
-                    // (2026-09-20).
                     HashManyAvx2.HashManySerial(
-                        new ReadOnlySpan<byte>(subtreeBase + b * 8 * chunkLen, 8 * chunkLen),
+                        new ReadOnlySpan<byte>(subtreeBase + b * 8 * chunkLen, (subtreeChunks - b * 8) * chunkLen),
                         key, counter + (ulong)(b * 8), _flags,
                         cvs.Slice(b * 64, 64));
                 }
 
                 ReduceCvs(cvs, subtreeChunks, key, _flags);
-                cvs.Slice(0, 8).CopyTo(_cvBuffer.AsSpan(item * 8, 8));
+                cvs.Slice(0, 8).CopyTo(new Span<uint>(_cvPtr + item * 8, 8));
             }
             else
             {
                 int batch = item - _subtrees;
                 long offset = (long)_subtrees * subtreeLen + (long)batch * 8 * chunkLen;
-                HashManyAvx2.HashMany(
+                HashManyAvx2.HashManySerial(
                     new ReadOnlySpan<byte>(_input + offset, 8 * chunkLen),
-                    8, key, _startCounter + (ulong)(_subtrees * subtreeChunks + batch * 8),
-                    _flags, _cvBuffer.AsSpan(_subtrees * 8 + batch * 64, 64));
+                    key, _startCounter + (ulong)(_subtrees * subtreeChunks + batch * 8),
+                    _flags, new Span<uint>(_cvPtr + _subtrees * 8 + batch * 64, 64));
             }
         }
     }
@@ -1204,8 +1370,13 @@ internal static partial class Blake3Core
             _hasPendingCv = false;
             _pendingShift = 0;
             _chunkBase = startChunk;
-            key[..8].CopyTo(KeySpan);
-            _chunkState = new ChunkState(key, startChunk, flags);
+            ref uint src = ref MemoryMarshal.GetReference(key);
+            ref uint dst = ref MemoryMarshal.GetReference(KeySpan);
+            Unsafe.WriteUnaligned(ref Unsafe.As<uint, byte>(ref dst),
+                Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.As<uint, byte>(ref src)));
+            Unsafe.WriteUnaligned(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref dst, 4)),
+                Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref src, 4))));
+            _chunkState.Initialize(key, startChunk, flags);
         }
 
         /// <summary>
@@ -1355,11 +1526,10 @@ internal static partial class Blake3Core
         {
             if (remainingLength == treeChunks * Blake3Constants.ChunkLen)
             {
-                int half = treeChunks / 2;
-                ReduceCvs(batchCvs, half, KeySpan, _flags);
-                ReduceCvs(batchCvs.Slice(half * 8), half, KeySpan, _flags);
+                ReduceCvsToTwo(batchCvs, treeChunks, KeySpan, _flags);
+                int half = treeChunks >> 1;
                 AddChunkCv(batchCvs.Slice(0, 8), (startCounter - _chunkBase) / (ulong)half + 1);
-                DeferSubtreeCv(batchCvs.Slice(half * 8, 8), BitOperations.Log2((uint)half));
+                DeferSubtreeCv(batchCvs.Slice(8, 8), BitOperations.Log2((uint)half));
             }
             else
             {
@@ -1367,7 +1537,7 @@ internal static partial class Blake3Core
                 AddChunkCv(batchCvs.Slice(0, 8), (startCounter - _chunkBase) / (ulong)treeChunks + 1);
             }
 
-            _chunkState = new ChunkState(KeySpan, startCounter + (ulong)treeChunks, _flags);
+            _chunkState.Initialize(KeySpan, startCounter + (ulong)treeChunks, _flags);
             return treeChunks * Blake3Constants.ChunkLen;
         }
 
@@ -1399,11 +1569,11 @@ internal static partial class Blake3Core
 #endif
 
             // Single-threaded here, so the interleaved schedule that won in the serial
-            // one-shot tree applies; the parallel workers keep the original kernel.
+            // one-shot tree applies; pass remaining tail so HashManySerial prefetches across batches.
             for (int b = 0; b < treeChunks / 8; b++)
             {
                 HashManyAvx2.HashManySerial(
-                    remaining.Slice(b * 8 * Blake3Constants.ChunkLen, 8 * Blake3Constants.ChunkLen),
+                    remaining.Slice(b * 8 * Blake3Constants.ChunkLen),
                     KeySpan, startCounter + (ulong)(b * 8), _flags,
                     batchCvs.Slice(b * 64, 64));
             }
@@ -1424,12 +1594,47 @@ internal static partial class Blake3Core
             for (int b = 0; b < treeChunks / 16; b++)
             {
                 HashManyAvx512.HashMany16(
-                    remaining.Slice(b * 16 * Blake3Constants.ChunkLen, 16 * Blake3Constants.ChunkLen),
+                    remaining.Slice(b * 16 * Blake3Constants.ChunkLen),
                     KeySpan, startCounter + (ulong)(b * 16), _flags,
                     batchCvs.Slice(b * 128, 128));
             }
 
             return FinishAlignedSubtree(remaining.Length, batchCvs, startCounter, treeChunks);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int HashRagged16Exact(ReadOnlySpan<byte> remaining, Span<uint> batchCvs)
+        {
+            ulong startCounter = _chunkState.ChunkCounter;
+            int chunks = remaining.Length / Blake3Constants.ChunkLen; // 12..15
+            HashManyAvx512.HashMany16Ragged(remaining, KeySpan, startCounter, _flags, batchCvs);
+
+            // Reduce the left aligned 8-chunk subtree via SIMD and push it; then handle remaining 4..7 chunks.
+            ReduceCvs(batchCvs.Slice(0, 64), 8, KeySpan, _flags);
+            AddChunkCv(batchCvs.Slice(0, 8), ((startCounter - _chunkBase) >> 3) + 1);
+
+            int rem = chunks - 8; // 4..7
+            if (rem == 4)
+            {
+                // Exact 12 KiB: chunks 8..11 are a 4-chunk subtree at an 8-aligned + 8 = 4-aligned counter.
+                HashTwoAvx2.HashParents2(batchCvs.Slice(8 * 8, 32), KeySpan, _flags | Blake3Constants.Parent, batchCvs.Slice(8 * 8, 16));
+                AddChunkCv(batchCvs.Slice(8 * 8, 8), ((startCounter - _chunkBase + 8) >> 1) + 1);
+                DeferSubtreeCv(batchCvs.Slice(8 * 8 + 8, 8), 1);
+            }
+            else
+            {
+                // 13..15 KiB: merge chunks 8..11 via SIMD, then chunks 12..chunks-2 serially, defer last chunk.
+                ReduceCvs(batchCvs.Slice(8 * 8, 32), 4, KeySpan, _flags);
+                AddChunkCv(batchCvs.Slice(8 * 8, 8), ((startCounter - _chunkBase + 8) >> 2) + 1);
+                for (int i = 12; i < chunks - 1; i++)
+                {
+                    AddChunkCv(batchCvs.Slice(i * 8, 8), startCounter - _chunkBase + (ulong)i + 1);
+                }
+                DeferChunkCv(batchCvs.Slice((chunks - 1) * 8, 8));
+            }
+
+            _chunkState.Initialize(KeySpan, startCounter + (ulong)chunks, _flags);
+            return chunks * Blake3Constants.ChunkLen;
         }
 #endif
 
@@ -1513,7 +1718,7 @@ internal static partial class Blake3Core
         private void StartPartialChunk(ulong counter, ReadOnlySpan<uint> prefixCv, ReadOnlySpan<byte> partial)
         {
             int lastBlock = (partial.Length - 1) >> 6;
-            _chunkState = new ChunkState(KeySpan, counter, _flags);
+            _chunkState.Initialize(KeySpan, counter, _flags);
             _chunkState.SetPrefix(prefixCv, lastBlock, partial.Slice(lastBlock * Blake3Constants.BlockLen));
         }
 
@@ -1569,8 +1774,23 @@ internal static partial class Blake3Core
                     ulong nextChunk = _chunkState.ChunkCounter + 1;
                     AddChunkCv(chunkCv, nextChunk - _chunkBase);
 
-                    _chunkState = new ChunkState(KeySpan, nextChunk, _flags);
+                    _chunkState.Initialize(KeySpan, nextChunk, _flags);
                 }
+
+#if NET8_0_OR_GREATER
+                // 12..15 exact full chunks at an 8-aligned counter on AVX-512: one 16-way ragged
+                // pass plus SIMD parent reduction instead of an 8-way AVX2 pass + 4..7-way pass.
+                if (HashManyAvx512.IsSupported && _chunkState.Len == 0
+                    && ((_chunkState.ChunkCounter - _chunkBase) & 7) == 0
+                    && remaining.Length >= 12 * Blake3Constants.ChunkLen
+                    && remaining.Length < 16 * Blake3Constants.ChunkLen
+                    && remaining.Length % Blake3Constants.ChunkLen == 0)
+                {
+                    int consumed = HashRagged16Exact(remaining, batchCvs);
+                    remaining = remaining.Slice(consumed);
+                    continue;
+                }
+#endif
 
                 // AVX2 aligned-subtree fast path: 8, 16, 32 or 64 chunks reduced to one CV with
                 // 8-way parent hashing. Kept out of line so this loop's register allocation
@@ -1638,7 +1858,7 @@ internal static partial class Blake3Core
                         continue;
                     }
 
-                    _chunkState = new ChunkState(KeySpan, startCounter + (ulong)chunks, _flags);
+                    _chunkState.Initialize(KeySpan, startCounter + (ulong)chunks, _flags);
 
                     if (!hasMore)
                     {
@@ -1688,6 +1908,26 @@ internal static partial class Blake3Core
                     HashFourAvx2.HashFour(remaining, chunks, KeySpan, startCounter, _flags, batchCvs);
 
                     bool hasMore = remaining.Length > Blake3Constants.ChunkLen * chunks;
+                    if (chunks == 4 && ((startCounter - _chunkBase) & 3) == 0 && HashTwoAvx2.IsSupported)
+                    {
+                        if (!hasMore)
+                        {
+                            HashTwoAvx2.HashParents2(batchCvs.Slice(0, 32), KeySpan,
+                                _flags | Blake3Constants.Parent, batchCvs.Slice(0, 16));
+                            AddChunkCv(batchCvs.Slice(0, 8), ((startCounter - _chunkBase) >> 1) + 1);
+                            _chunkState.Initialize(KeySpan, startCounter + 4, _flags);
+                            DeferSubtreeCv(batchCvs.Slice(8, 8), 1);
+                            remaining = default;
+                            continue;
+                        }
+
+                        ReduceCvs(batchCvs.Slice(0, 32), 4, KeySpan, _flags);
+                        AddChunkCv(batchCvs.Slice(0, 8), ((startCounter - _chunkBase) >> 2) + 1);
+                        _chunkState.Initialize(KeySpan, startCounter + 4, _flags);
+                        remaining = remaining.Slice(Blake3Constants.ChunkLen * 4);
+                        continue;
+                    }
+
                     int cvsToAdd = hasMore ? chunks : chunks - 1;
 
                     for (int i = 0; i < cvsToAdd; i++)
@@ -1695,7 +1935,7 @@ internal static partial class Blake3Core
                         AddChunkCv(batchCvs.Slice(i * 8, 8), startCounter - _chunkBase + (ulong)i + 1);
                     }
 
-                    _chunkState = new ChunkState(KeySpan, startCounter + (ulong)chunks, _flags);
+                    _chunkState.Initialize(KeySpan, startCounter + (ulong)chunks, _flags);
 
                     if (!hasMore)
                     {
@@ -1724,7 +1964,7 @@ internal static partial class Blake3Core
                         AddChunkCv(batchCvs.Slice(i * 8, 8), startCounter - _chunkBase + (ulong)i + 1);
                     }
 
-                    _chunkState = new ChunkState(KeySpan, startCounter + 4, _flags);
+                    _chunkState.Initialize(KeySpan, startCounter + 4, _flags);
 
                     if (!hasMore)
                     {
@@ -1775,7 +2015,7 @@ internal static partial class Blake3Core
                         AddChunkCv(batchCvs.Slice(i * 8, 8), startCounter - _chunkBase + (ulong)i + 1);
                     }
 
-                    _chunkState = new ChunkState(KeySpan, startCounter + (ulong)chunks, _flags);
+                    _chunkState.Initialize(KeySpan, startCounter + (ulong)chunks, _flags);
 
                     if (!hasMore)
                     {
@@ -1806,7 +2046,7 @@ internal static partial class Blake3Core
                     bool hasMore = remaining.Length > Blake3Constants.ChunkLen * 2;
                     if (hasMore)
                         AddChunkCv(batchCvs.Slice(8, 8), startCounter - _chunkBase + 2);
-                    _chunkState = new ChunkState(KeySpan, startCounter + 2, _flags);
+                    _chunkState.Initialize(KeySpan, startCounter + 2, _flags);
                     if (!hasMore)
                         DeferChunkCv(batchCvs.Slice(8, 8));
                     remaining = remaining.Slice(Blake3Constants.ChunkLen * 2);
@@ -1833,7 +2073,7 @@ internal static partial class Blake3Core
 
                     ulong nextChunk = _chunkState.ChunkCounter + 1;
                     AddChunkCv(chunkCv, nextChunk - _chunkBase);
-                    _chunkState = new ChunkState(KeySpan, nextChunk, _flags);
+                    _chunkState.Initialize(KeySpan, nextChunk, _flags);
                     remaining = remaining.Slice(Blake3Constants.ChunkLen);
                     continue;
                 }
@@ -1875,21 +2115,20 @@ internal static partial class Blake3Core
                 ? input.Length / chunkLen - 1
                 : input.Length / chunkLen;
 
-            // Unit of work. 64 chunks above the mid-size band, as before. Inside the band a
-            // 64-chunk unit cannot produce two items, so this path used to fall back to serial
-            // below ~72 KiB while the one-shot tree fanned out from ~32 KiB -- which is most of
-            // why the adapters measured 2.9x the one-shot at 64 KiB. A 16-chunk unit is still a
-            // canonical subtree whenever the chunk counter is 16-aligned, so the same fan-out
-            // becomes available from 32 chunks.
-            int subtreeChunks = usableChunks >= 2 * 64 ? 64 : 16;
-
-            // Gate exactly the band the one-shot gates (32 KiB to 256 KiB), so both paths switch
-            // together. Above it nothing changes: 64-chunk units, no gate, as before.
-            bool midSize = input.Length <= Blake3Tree.LoadGatedLength;
+            // Unit of work: keep 16-chunk units until there are enough 64-chunk units to keep
+            // every core busy (~4 per core on 16 threads = 1 MiB). Previously switching to 64
+            // chunks at 128 KiB left 256 KiB / 512 KiB / 1 MiB with only 4 / 8 / 16 units.
+            int max16Chunks = Math.Max(2 * 64, Environment.ProcessorCount * 64);
+            int subtreeChunks = usableChunks > max16Chunks ? 64 : 16;
+            if (subtreeChunks == 64 && ((_chunkState.ChunkCounter & 63) != 0 || ((_chunkState.ChunkCounter - _chunkBase) & 63) != 0))
+            {
+                subtreeChunks = 16;
+            }
 
             // The parallel path needs a counter aligned to the unit so each subtree is canonical
             // and can be reduced to a single CV by its worker.
-            if ((_chunkState.ChunkCounter & (ulong)(subtreeChunks - 1)) != 0)
+            if ((_chunkState.ChunkCounter & (ulong)(subtreeChunks - 1)) != 0
+                || ((_chunkState.ChunkCounter - _chunkBase) & (ulong)(subtreeChunks - 1)) != 0)
             {
                 Update(input);
                 return;
@@ -1924,31 +2163,28 @@ internal static partial class Blake3Core
                 return;
             }
 
-            // In the band, yield to other in-flight mid-size hashes exactly as the one-shot does,
-            // and against the same counter. Lowering a parallel cutoff without this gate cost 22%
-            // of aggregate throughput at sixteen concurrent callers once before.
-            if (midSize)
+            // Gate concurrency across all sizes, matching HashMidSize (mid-size) and
+            // HashAllAtOnceParallel (large): under heavy concurrent load, fall back to serial
+            // Update instead of oversubscribing the thread pool.
+            int slots = input.Length <= Blake3Tree.LoadGatedLength
+                ? Blake3Tree.FanOutSlots
+                : Blake3Tree.LargeFanOutSlots;
+
+            int others = Blake3Tree.EnterMidSize();
+            try
             {
-                int others = Blake3Tree.EnterMidSize();
-                try
+                if (others >= slots)
                 {
-                    if (others >= Blake3Tree.FanOutSlots)
-                    {
-                        Update(input);
-                        return;
-                    }
-
-                    UpdateWithJoinCore(input, subtreeChunks, subtrees, tailBatches, items, deferLast);
-                }
-                finally
-                {
-                    Blake3Tree.LeaveMidSize();
+                    Update(input);
+                    return;
                 }
 
-                return;
+                UpdateWithJoinCore(input, subtreeChunks, subtrees, tailBatches, items, deferLast);
             }
-
-            UpdateWithJoinCore(input, subtreeChunks, subtrees, tailBatches, items, deferLast);
+            finally
+            {
+                Blake3Tree.LeaveMidSize();
+            }
         }
 
         [SkipLocalsInit]
@@ -2088,34 +2324,72 @@ internal static partial class Blake3Core
             nint keyAddr = (nint)keyPtr;
 
             // Layout: one CV per subtree, then 8 CVs per tail batch.
-            var cvBuffer = ArrayPool<uint>.Shared.Rent(subtrees * 8 + tailBatches * 64);
+            // Use stack storage up to 64 CVs (up to 1 MiB at 16-chunk units, 4 MiB at 64-chunk
+            // units) to skip ArrayPool contention and full-bucket clearing.
+            int totalCvs = subtrees + tailBatches * 8;
+            uint[]? rented = totalCvs > 64 ? ArrayPool<uint>.Shared.Rent(totalCvs * 8) : null;
+            Span<uint> stackCvs = rented is null ? stackalloc uint[64 * 8] : default;
+            Span<uint> cvSpan = rented is not null
+                ? rented.AsSpan(0, totalCvs * 8)
+                : stackCvs.Slice(0, totalCvs * 8);
 
             try
             {
                 fixed (byte* inputBase = &Unsafe.AsRef(in MemoryMarshal.GetReference(input)))
+                fixed (uint* cvPtr = cvSpan)
                 {
-                    // The same flat fan-out the one-shot tree uses, rather than Parallel.For.
-                    // Parallel.For's replicating tasks wake the pool one hop at a time, which
-                    // measured 18-27% slower there; this path was simply never migrated with it.
-                    // RunOnPool returns only once every item has settled, so the pinned input
-                    // and the stack-allocated key stay valid for exactly as long as before.
-                    new JoinJob(items, inputBase, (uint*)keyAddr, cvBuffer, startCounter,
+                    new JoinJob(items, inputBase, (uint*)keyAddr, cvPtr, startCounter,
                         flagsCopy, subtreesLocal, subtreeChunks).RunOnPool(Environment.ProcessorCount);
                 }
 
-                Span<uint> tempCv = stackalloc uint[8];
-
-                // Merge subtree CVs (units of subtreeChunks chunks; see AddChunkCv).
-                int mergedSubtrees = deferLast && tailBatches == 0 ? subtrees - 1 : subtrees;
-                for (int i = 0; i < mergedSubtrees; i++)
+                // Merge subtree CVs using SIMD parent reductions on maximal aligned power-of-two blocks.
+                ulong relUnit = (startCounter - _chunkBase) >> shift;
+                if (deferLast && tailBatches == 0 && subtrees >= 2
+                    && BitOperations.IsPow2((uint)subtrees)
+                    && (relUnit & (ulong)(subtrees - 1)) == 0)
                 {
-                    cvBuffer.AsSpan(i * 8, 8).CopyTo(tempCv);
-                    AddChunkCv(tempCv, ((startCounter - _chunkBase) >> shift) + (ulong)i + 1);
+                    ReduceCvsToTwo(cvSpan, subtrees, KeySpan, _flags);
+                    int halfSubtrees = subtrees >> 1;
+                    int halfLog = BitOperations.Log2((uint)halfSubtrees);
+                    AddChunkCv(cvSpan.Slice(0, 8), (relUnit >> halfLog) + 1);
+                    DeferSubtreeCv(cvSpan.Slice(8, 8), shift + halfLog);
                 }
-
-                if (mergedSubtrees != subtrees)
+                else
                 {
-                    DeferSubtreeCv(cvBuffer.AsSpan(mergedSubtrees * 8, 8), shift);
+                    int mergedSubtrees = deferLast && tailBatches == 0 ? subtrees - 1 : subtrees;
+                    int idx = 0;
+                    while (idx < mergedSubtrees)
+                    {
+                        int rem = mergedSubtrees - idx;
+                        ulong pos = relUnit + (ulong)idx;
+                        int maxPow2 = 1 << BitOperations.Log2((uint)rem);
+                        if (pos != 0)
+                        {
+                            int tz = BitOperations.TrailingZeroCount(pos);
+                            if (tz < 30)
+                            {
+                                int alignLimit = 1 << tz;
+                                if (maxPow2 > alignLimit) maxPow2 = alignLimit;
+                            }
+                        }
+
+                        if (maxPow2 >= 2)
+                        {
+                            ReduceCvs(cvSpan.Slice(idx * 8, maxPow2 * 8), maxPow2, KeySpan, _flags);
+                            int log2 = BitOperations.Log2((uint)maxPow2);
+                            AddChunkCv(cvSpan.Slice(idx * 8, 8), (pos >> log2) + 1);
+                        }
+                        else
+                        {
+                            AddChunkCv(cvSpan.Slice(idx * 8, 8), pos + 1);
+                        }
+                        idx += maxPow2;
+                    }
+
+                    if (mergedSubtrees != subtrees)
+                    {
+                        DeferSubtreeCv(cvSpan.Slice(mergedSubtrees * 8, 8), shift);
+                    }
                 }
 
                 // Merge tail batch chunk CVs (units of 1 chunk).
@@ -2123,22 +2397,23 @@ internal static partial class Blake3Core
                 int mergedTail = deferLast && tailBatches > 0 ? tailBatches * 8 - 1 : tailBatches * 8;
                 for (int j = 0; j < mergedTail; j++)
                 {
-                    cvBuffer.AsSpan(subtrees * 8 + j * 8, 8).CopyTo(tempCv);
-                    AddChunkCv(tempCv, tailStart + (ulong)j + 1);
+                    AddChunkCv(cvSpan.Slice((subtrees + j) * 8, 8), tailStart + (ulong)j + 1);
                 }
 
                 if (mergedTail != tailBatches * 8)
                 {
-                    DeferChunkCv(cvBuffer.AsSpan(subtrees * 8 + mergedTail * 8, 8));
+                    DeferChunkCv(cvSpan.Slice((subtrees + mergedTail) * 8, 8));
                 }
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(cvBuffer, clearArray: true);
+                cvSpan.Clear();
+                if (rented is not null)
+                    ArrayPool<uint>.Shared.Return(rented, clearArray: false);
             }
 
             int consumedChunks = subtrees * subtreeChunks + tailBatches * 8;
-            _chunkState = new ChunkState(KeySpan, startCounter + (ulong)consumedChunks, _flags);
+            _chunkState.Initialize(KeySpan, startCounter + (ulong)consumedChunks, _flags);
 
             // Remaining < 8 full chunks plus the reserved final chunk; Update handles it.
             // Nothing remains when the last unit was deferred.
@@ -2154,6 +2429,18 @@ internal static partial class Blake3Core
         {
             if (_hasPendingCv || _cvStackLen != 0 || !BitConverter.IsLittleEndian) return false;
             _chunkState.RootBytes32(output);
+            return true;
+        }
+
+        /// <summary>
+        /// Writes the 64-byte XOF block and returns true when the input so far is a single chunk;
+        /// otherwise writes nothing and returns false.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryFinalizeSingleChunk64(Span<byte> output)
+        {
+            if (_hasPendingCv || _cvStackLen != 0 || !BitConverter.IsLittleEndian) return false;
+            _chunkState.RootBytes64(output);
             return true;
         }
 
@@ -2232,9 +2519,11 @@ internal static partial class Blake3Core
         /// </remarks>
         public void Clear()
         {
-            KeySpan.Clear();
+            ref byte keyRef = ref Unsafe.As<uint, byte>(ref MemoryMarshal.GetReference(KeySpan));
+            Unsafe.WriteUnaligned(ref keyRef, default(Vector128<byte>));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref keyRef, 16), default(Vector128<byte>));
             ClearUsedCvStack();
-            _chunkState = default;
+            _chunkState.Clear();
             _cvStackLen = 0;
             _hasPendingCv = false;
         }
@@ -2263,7 +2552,7 @@ internal static partial class Blake3Core
             ClearUsedCvStack();
             _cvStackLen = 0;
             _hasPendingCv = false;
-            _chunkState = new ChunkState(KeySpan, _chunkBase, _flags);
+            _chunkState.Initialize(KeySpan, _chunkBase, _flags);
         }
     }
 }

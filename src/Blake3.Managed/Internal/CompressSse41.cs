@@ -596,6 +596,35 @@ internal static class CompressSse41
         VectorCompat.Store(Sse2.Xor(row1, row3), ref outRef, 4);
     }
 
+    /// <summary>
+    /// Root compression of a final block of 0..64 bytes, producing all 64 root output bytes
+    /// directly without staging an <c>Output</c> struct.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void CompressPartialBlockRoot64(ReadOnlySpan<uint> cv, ReadOnlySpan<byte> block,
+        ulong counter, uint flags, Span<uint> output)
+    {
+        ref uint cvRef = ref MemoryMarshal.GetReference(cv);
+        var cv0 = VectorCompat.Load(ref cvRef);
+        var cv1 = VectorCompat.Load(ref cvRef, 4);
+        var row0 = cv0;
+        var row1 = cv1;
+        var row2 = Vector128.Create(Blake3Constants.Iv0, Blake3Constants.Iv1,
+            Blake3Constants.Iv2, Blake3Constants.Iv3);
+        var row3 = Vector128.Create((uint)counter, (uint)(counter >> 32), (uint)block.Length, flags);
+
+        LoadPaddedBlock(block, out var m0, out var m1, out var m2, out var m3);
+
+        DoRoundsShuffle(ref row0, ref row1, ref row2, ref row3, m0, m1, m2, m3);
+
+        ref uint outRef = ref MemoryMarshal.GetReference(output);
+        VectorCompat.Store(Sse2.Xor(row0, row2), ref outRef);
+        VectorCompat.Store(Sse2.Xor(row1, row3), ref outRef, 4);
+        VectorCompat.Store(Sse2.Xor(row2, cv0), ref outRef, 8);
+        VectorCompat.Store(Sse2.Xor(row3, cv1), ref outRef, 12);
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Compress(ReadOnlySpan<uint> cv, ReadOnlySpan<uint> block,

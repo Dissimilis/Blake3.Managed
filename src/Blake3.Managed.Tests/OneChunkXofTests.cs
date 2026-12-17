@@ -12,7 +12,7 @@ public class OneChunkXofTests
     public static IEnumerable<object[]> Cases()
     {
         foreach (int inputLength in new[] { 0, 1, 63, 64, 65, 127, 128, 129, 1023, 1024 })
-        foreach (int outputLength in new[] { 65, 128, 129, 200, 1000, 4100 })
+        foreach (int outputLength in new[] { 64, 65, 128, 129, 200, 256, 1000, 4100 })
         {
             yield return new object[] { inputLength, outputLength };
         }

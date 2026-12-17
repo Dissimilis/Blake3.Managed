@@ -56,4 +56,29 @@ public class HashFourAvx2Tests
         keyed2.Update(input);
         Assert.Equal(keyed2.Finalize(), keyed.Finalize());
     }
+
+    [Fact]
+    public void OutputFourMatchesPerBlockRootCompressionWithCounterCarry()
+    {
+        if (!HashFourAvx2.IsSupported) return;
+        uint[] cv = MemoryMarshal.Cast<byte, uint>(HasherTests.MakeTestInput(32)).ToArray();
+        uint[] block = MemoryMarshal.Cast<byte, uint>(HasherTests.MakeTestInput(64)).ToArray();
+        foreach (ulong counter in new[] { 0UL, 1UL, (ulong)uint.MaxValue - 2, (ulong)uint.MaxValue, 1UL << 44 })
+        foreach (uint blockLen in new[] { 64u, 37u, 0u })
+        foreach (uint flags in new[] { 0u, Blake3Constants.KeyedHash, Blake3Constants.Parent })
+        {
+            byte[] expected = new byte[256];
+            uint[] state = new uint[16];
+            for (int b = 0; b < 4; b++)
+            {
+                Blake3Core.CompressInPlace(cv, block, counter + (ulong)b, blockLen,
+                    flags | Blake3Constants.Root, state);
+                MemoryMarshal.AsBytes(state.AsSpan()).CopyTo(expected.AsSpan(b * 64));
+            }
+
+            byte[] actual = new byte[256];
+            HashFourAvx2.OutputFour(cv, block, counter, blockLen, flags, actual);
+            Assert.Equal(expected, actual);
+        }
+    }
 }

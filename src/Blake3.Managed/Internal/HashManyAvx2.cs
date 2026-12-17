@@ -76,6 +76,41 @@ internal static class HashManyAvx2
         b = RotateRight7(Avx2.Xor(b, c));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CreateCounters(ulong startCounter, out Vector256<uint> counterLo, out Vector256<uint> counterHi)
+    {
+        if (startCounter <= uint.MaxValue - 7)
+        {
+            counterLo = Avx2.Add(Vector256.Create((uint)startCounter), Vector256.Create(0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u));
+            counterHi = Vector256.Create((uint)(startCounter >> 32));
+            return;
+        }
+
+        counterLo = Vector256.Create(
+            (uint)(startCounter + 0), (uint)(startCounter + 1),
+            (uint)(startCounter + 2), (uint)(startCounter + 3),
+            (uint)(startCounter + 4), (uint)(startCounter + 5),
+            (uint)(startCounter + 6), (uint)(startCounter + 7));
+        counterHi = Vector256.Create(
+            (uint)((startCounter + 0) >> 32), (uint)((startCounter + 1) >> 32),
+            (uint)((startCounter + 2) >> 32), (uint)((startCounter + 3) >> 32),
+            (uint)((startCounter + 4) >> 32), (uint)((startCounter + 5) >> 32),
+            (uint)((startCounter + 6) >> 32), (uint)((startCounter + 7) >> 32));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void Prefetch8(byte* pf)
+    {
+        Sse.Prefetch0(pf + 0 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 1 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 2 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 3 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 4 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 5 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 6 * Blake3Constants.ChunkLen);
+        Sse.Prefetch0(pf + 7 * Blake3Constants.ChunkLen);
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void HashMany(ReadOnlySpan<byte> chunks, int numChunks,
@@ -83,6 +118,7 @@ internal static class HashManyAvx2
                                        uint flags, Span<uint> cvs)
     {
         const int blocksPerChunk = Blake3Constants.ChunkLen / Blake3Constants.BlockLen; // 16
+        bool hasNext = chunks.Length >= 16 * Blake3Constants.ChunkLen;
 
         Vector256<uint> cv0 = Vector256.Create(key[0]);
         Vector256<uint> cv1 = Vector256.Create(key[1]);
@@ -93,16 +129,7 @@ internal static class HashManyAvx2
         Vector256<uint> cv6 = Vector256.Create(key[6]);
         Vector256<uint> cv7 = Vector256.Create(key[7]);
 
-        var counterLo = Vector256.Create(
-            (uint)(startCounter + 0), (uint)(startCounter + 1),
-            (uint)(startCounter + 2), (uint)(startCounter + 3),
-            (uint)(startCounter + 4), (uint)(startCounter + 5),
-            (uint)(startCounter + 6), (uint)(startCounter + 7));
-        var counterHi = Vector256.Create(
-            (uint)((startCounter + 0) >> 32), (uint)((startCounter + 1) >> 32),
-            (uint)((startCounter + 2) >> 32), (uint)((startCounter + 3) >> 32),
-            (uint)((startCounter + 4) >> 32), (uint)((startCounter + 5) >> 32),
-            (uint)((startCounter + 6) >> 32), (uint)((startCounter + 7) >> 32));
+        CreateCounters(startCounter, out var counterLo, out var counterHi);
 
         var ivVec0 = Vector256.Create(Blake3Constants.Iv0);
         var ivVec1 = Vector256.Create(Blake3Constants.Iv1);
@@ -116,6 +143,14 @@ internal static class HashManyAvx2
 
             for (int blockIdx = 0; blockIdx < blocksPerChunk; blockIdx++)
             {
+                if (hasNext)
+                {
+                    byte* pf = blockIdx < 12
+                        ? chunksPtr + (blockIdx + 4) * 64
+                        : chunksPtr + 8 * Blake3Constants.ChunkLen + (blockIdx - 12) * 64;
+                    Prefetch8(pf);
+                }
+
                 byte* blockBase = chunksPtr + blockIdx * 64;
 
                 // Load lower 8 words (0-7) from each of 8 chunks contiguously
@@ -330,6 +365,7 @@ internal static class HashManyAvx2
                                        uint flags, Span<uint> cvs)
     {
         const int blocksPerChunk = Blake3Constants.ChunkLen / Blake3Constants.BlockLen; // 16
+        bool hasNext = chunks.Length >= 16 * Blake3Constants.ChunkLen;
 
         Vector256<uint> cv0 = Vector256.Create(key[0]);
         Vector256<uint> cv1 = Vector256.Create(key[1]);
@@ -340,16 +376,7 @@ internal static class HashManyAvx2
         Vector256<uint> cv6 = Vector256.Create(key[6]);
         Vector256<uint> cv7 = Vector256.Create(key[7]);
 
-        var counterLo = Vector256.Create(
-            (uint)(startCounter + 0), (uint)(startCounter + 1),
-            (uint)(startCounter + 2), (uint)(startCounter + 3),
-            (uint)(startCounter + 4), (uint)(startCounter + 5),
-            (uint)(startCounter + 6), (uint)(startCounter + 7));
-        var counterHi = Vector256.Create(
-            (uint)((startCounter + 0) >> 32), (uint)((startCounter + 1) >> 32),
-            (uint)((startCounter + 2) >> 32), (uint)((startCounter + 3) >> 32),
-            (uint)((startCounter + 4) >> 32), (uint)((startCounter + 5) >> 32),
-            (uint)((startCounter + 6) >> 32), (uint)((startCounter + 7) >> 32));
+        CreateCounters(startCounter, out var counterLo, out var counterHi);
 
         var ivVec0 = Vector256.Create(Blake3Constants.Iv0);
         var ivVec1 = Vector256.Create(Blake3Constants.Iv1);
@@ -363,6 +390,14 @@ internal static class HashManyAvx2
 
             for (int blockIdx = 0; blockIdx < blocksPerChunk; blockIdx++)
             {
+                if (hasNext)
+                {
+                    byte* pf = blockIdx < 12
+                        ? chunksPtr + (blockIdx + 4) * 64
+                        : chunksPtr + 8 * Blake3Constants.ChunkLen + (blockIdx - 12) * 64;
+                    Prefetch8(pf);
+                }
+
                 byte* blockBase = chunksPtr + blockIdx * 64;
 
                 // Load lower 8 words (0-7) from each of 8 chunks contiguously
@@ -1429,7 +1464,7 @@ internal static class HashManyAvx2
         fixed (uint* inPtr = parentBlocks)
         {
             byte* basePtr = (byte*)inPtr;
-            Vector256<uint>* m = stackalloc Vector256<uint>[16];
+            Vector256<uint>* m = stackalloc Vector256<uint>[17]; // [16]: the per-round barrier slot
 
             // Load lower 8 words (0-7) of each of the 8 parent blocks (stride 64B)
             var r0 = Unsafe.ReadUnaligned<Vector256<uint>>(basePtr + 0 * 64);
@@ -1524,68 +1559,103 @@ internal static class HashManyAvx2
             Vector256<uint> s15 = Vector256.Create(flags);
 
             // Round 0: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-            G256(ref s0, ref s4, ref s8,  ref s12, m[0],  m[1]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[2],  m[3]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[4],  m[5]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[6],  m[7]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[8],  m[9]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[10], m[11]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[12], m[13]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[14], m[15]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+            Barrier(m, s0);
             // Round 1: 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8
-            G256(ref s0, ref s4, ref s8,  ref s12, m[2],  m[6]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[3],  m[10]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[7],  m[0]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[4],  m[13]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[1],  m[11]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[12], m[5]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[9],  m[14]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[15], m[8]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]);
+            Barrier(m, s0);
             // Round 2: 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1
-            G256(ref s0, ref s4, ref s8,  ref s12, m[3],  m[4]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[10], m[12]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[13], m[2]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[7],  m[14]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[6],  m[5]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[9],  m[0]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[11], m[15]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[8],  m[1]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[3], m[4], m[10], m[12], m[13], m[2], m[7], m[14]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[6], m[5], m[9], m[0], m[11], m[15], m[8], m[1]);
+            Barrier(m, s0);
             // Round 3: 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6
-            G256(ref s0, ref s4, ref s8,  ref s12, m[10], m[7]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[12], m[9]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[14], m[3]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[13], m[15]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[4],  m[0]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[11], m[2]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[5],  m[8]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[1],  m[6]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[10], m[7], m[12], m[9], m[14], m[3], m[13], m[15]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[4], m[0], m[11], m[2], m[5], m[8], m[1], m[6]);
+            Barrier(m, s0);
             // Round 4: 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4
-            G256(ref s0, ref s4, ref s8,  ref s12, m[12], m[13]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[9],  m[11]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[15], m[10]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[14], m[8]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[7],  m[2]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[5],  m[3]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[0],  m[1]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[6],  m[4]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[12], m[13], m[9], m[11], m[15], m[10], m[14], m[8]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[7], m[2], m[5], m[3], m[0], m[1], m[6], m[4]);
+            Barrier(m, s0);
             // Round 5: 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7
-            G256(ref s0, ref s4, ref s8,  ref s12, m[9],  m[14]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[11], m[5]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[8],  m[12]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[15], m[1]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[13], m[3]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[0],  m[10]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[2],  m[6]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[4],  m[7]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[9], m[14], m[11], m[5], m[8], m[12], m[15], m[1]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[13], m[3], m[0], m[10], m[2], m[6], m[4], m[7]);
+            Barrier(m, s0);
             // Round 6: 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13
-            G256(ref s0, ref s4, ref s8,  ref s12, m[11], m[15]);
-            G256(ref s1, ref s5, ref s9,  ref s13, m[5],  m[0]);
-            G256(ref s2, ref s6, ref s10, ref s14, m[1],  m[9]);
-            G256(ref s3, ref s7, ref s11, ref s15, m[8],  m[6]);
-            G256(ref s0, ref s5, ref s10, ref s15, m[14], m[10]);
-            G256(ref s1, ref s6, ref s11, ref s12, m[2],  m[12]);
-            G256(ref s2, ref s7, ref s8,  ref s13, m[3],  m[4]);
-            G256(ref s3, ref s4, ref s9,  ref s14, m[7],  m[13]);
+            G256x4(
+                ref s0, ref s4, ref s8, ref s12,
+                ref s1, ref s5, ref s9, ref s13,
+                ref s2, ref s6, ref s10, ref s14,
+                ref s3, ref s7, ref s11, ref s15,
+                m[11], m[15], m[5], m[0], m[1], m[9], m[8], m[6]);
+            G256x4(
+                ref s0, ref s5, ref s10, ref s15,
+                ref s1, ref s6, ref s11, ref s12,
+                ref s2, ref s7, ref s8, ref s13,
+                ref s3, ref s4, ref s9, ref s14,
+                m[14], m[10], m[2], m[12], m[3], m[4], m[7], m[13]);
+            Barrier(m, s0);
 
             cv0 = Avx2.Xor(s0, s8);
             cv1 = Avx2.Xor(s1, s9);

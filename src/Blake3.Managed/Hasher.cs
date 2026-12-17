@@ -466,6 +466,7 @@ public unsafe struct Hasher : IDisposable
     {
         if (!_initialized) ThrowNotInitialized();
         if (hash.Length == Blake3.Managed.Hash.Size && _state.TryFinalizeSingleChunk32(hash)) return;
+        if (hash.Length == Blake3Constants.BlockLen && _state.TryFinalizeSingleChunk64(hash)) return;
         var output = _state.Finalize();
         output.RootOutputBytes(hash);
     }

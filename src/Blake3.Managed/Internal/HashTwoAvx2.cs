@@ -574,4 +574,51 @@ internal static class HashTwoAvx2
         VectorCompat.Store(Avx2.Permute2x128(cv0, cv1, 0x31), ref destination, 8);
     }
 
+    /// <summary>
+    /// Writes two consecutive 64-byte root output blocks (128 bytes) starting at
+    /// <paramref name="counter"/>, one in each 128-bit lane, without any transpose.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    internal static void OutputTwo(ReadOnlySpan<uint> inputCv, ReadOnlySpan<uint> block,
+        ulong counter, uint blockLen, uint flags, Span<byte> output)
+    {
+        ref uint cvRef = ref MemoryMarshal.GetReference(inputCv);
+        var key0 = VectorCompat.Load(ref cvRef);
+        var key1 = VectorCompat.Load(ref cvRef, 4);
+        var cv0 = Vector256.Create(key0, key0);
+        var cv1 = Vector256.Create(key1, key1);
+
+        var iv = Vector128.Create(Blake3Constants.Iv0, Blake3Constants.Iv1,
+            Blake3Constants.Iv2, Blake3Constants.Iv3);
+        var r0 = cv0;
+        var r1 = cv1;
+        var r2 = Vector256.Create(iv, iv);
+        uint rootFlags = flags | Blake3Constants.Root;
+        ulong c1 = counter + 1;
+        var r3 = Vector256.Create(
+            (uint)counter, (uint)(counter >> 32), blockLen, rootFlags,
+            (uint)c1, (uint)(c1 >> 32), blockLen, rootFlags);
+
+        ref uint mRef = ref MemoryMarshal.GetReference(block);
+        var b0 = VectorCompat.Load(ref mRef);
+        var b1 = VectorCompat.Load(ref mRef, 4);
+        var b2 = VectorCompat.Load(ref mRef, 8);
+        var b3 = VectorCompat.Load(ref mRef, 12);
+        DoRoundsShuffle(ref r0, ref r1, ref r2, ref r3,
+            Vector256.Create(b0, b0), Vector256.Create(b1, b1),
+            Vector256.Create(b2, b2), Vector256.Create(b3, b3));
+
+        var o0 = Avx2.Xor(r0, r2);
+        var o1 = Avx2.Xor(r1, r3);
+        var o2 = Avx2.Xor(r2, cv0);
+        var o3 = Avx2.Xor(r3, cv1);
+
+        ref uint dst = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<byte, uint>(output));
+        VectorCompat.Store(Avx2.Permute2x128(o0, o1, 0x20), ref dst);
+        VectorCompat.Store(Avx2.Permute2x128(o2, o3, 0x20), ref dst, 8);
+        VectorCompat.Store(Avx2.Permute2x128(o0, o1, 0x31), ref dst, 16);
+        VectorCompat.Store(Avx2.Permute2x128(o2, o3, 0x31), ref dst, 24);
+    }
+
 }

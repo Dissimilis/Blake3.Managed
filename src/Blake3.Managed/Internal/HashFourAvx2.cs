@@ -892,4 +892,76 @@ internal static class HashFourAvx2
         s2_ref = s2;
         s3_ref = s3;
     }
+
+    /// <summary>
+    /// Writes four consecutive 64-byte root output blocks (256 bytes) starting at
+    /// <paramref name="counter"/> as two interleaved shuffle chains, without any transpose.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    internal static void OutputFour(ReadOnlySpan<uint> inputCv, ReadOnlySpan<uint> block,
+        ulong counter, uint blockLen, uint flags, Span<byte> output)
+    {
+        ref uint cvRef = ref MemoryMarshal.GetReference(inputCv);
+        var key0 = VectorCompat.Load(ref cvRef);
+        var key1 = VectorCompat.Load(ref cvRef, 4);
+        var cv0 = Vector256.Create(key0, key0);
+        var cv1 = Vector256.Create(key1, key1);
+
+        var iv = Vector128.Create(Blake3Constants.Iv0, Blake3Constants.Iv1,
+            Blake3Constants.Iv2, Blake3Constants.Iv3);
+        var ivRow = Vector256.Create(iv, iv);
+        uint rootFlags = flags | Blake3Constants.Root;
+
+        ulong c1 = counter + 1;
+        ulong c2 = counter + 2;
+        ulong c3 = counter + 3;
+
+        var r0 = cv0;
+        var r1 = cv1;
+        var r2 = ivRow;
+        var r3 = Vector256.Create(
+            (uint)counter, (uint)(counter >> 32), blockLen, rootFlags,
+            (uint)c1, (uint)(c1 >> 32), blockLen, rootFlags);
+
+        var s0 = cv0;
+        var s1 = cv1;
+        var s2 = ivRow;
+        var s3 = Vector256.Create(
+            (uint)c2, (uint)(c2 >> 32), blockLen, rootFlags,
+            (uint)c3, (uint)(c3 >> 32), blockLen, rootFlags);
+
+        ref uint mRef = ref MemoryMarshal.GetReference(block);
+        var b0 = VectorCompat.Load(ref mRef);
+        var b1 = VectorCompat.Load(ref mRef, 4);
+        var b2 = VectorCompat.Load(ref mRef, 8);
+        var b3 = VectorCompat.Load(ref mRef, 12);
+        var m0 = Vector256.Create(b0, b0);
+        var m1 = Vector256.Create(b1, b1);
+        var m2 = Vector256.Create(b2, b2);
+        var m3 = Vector256.Create(b3, b3);
+
+        DoRoundsShuffle2(ref r0, ref r1, ref r2, ref r3, m0, m1, m2, m3,
+            ref s0, ref s1, ref s2, ref s3, m0, m1, m2, m3);
+
+        var o0 = Avx2.Xor(r0, r2);
+        var o1 = Avx2.Xor(r1, r3);
+        var o2 = Avx2.Xor(r2, cv0);
+        var o3 = Avx2.Xor(r3, cv1);
+
+        var p0 = Avx2.Xor(s0, s2);
+        var p1 = Avx2.Xor(s1, s3);
+        var p2 = Avx2.Xor(s2, cv0);
+        var p3 = Avx2.Xor(s3, cv1);
+
+        ref uint dst = ref MemoryMarshal.GetReference(MemoryMarshal.Cast<byte, uint>(output));
+        VectorCompat.Store(Avx2.Permute2x128(o0, o1, 0x20), ref dst);
+        VectorCompat.Store(Avx2.Permute2x128(o2, o3, 0x20), ref dst, 8);
+        VectorCompat.Store(Avx2.Permute2x128(o0, o1, 0x31), ref dst, 16);
+        VectorCompat.Store(Avx2.Permute2x128(o2, o3, 0x31), ref dst, 24);
+        VectorCompat.Store(Avx2.Permute2x128(p0, p1, 0x20), ref dst, 32);
+        VectorCompat.Store(Avx2.Permute2x128(p2, p3, 0x20), ref dst, 40);
+        VectorCompat.Store(Avx2.Permute2x128(p0, p1, 0x31), ref dst, 48);
+        VectorCompat.Store(Avx2.Permute2x128(p2, p3, 0x31), ref dst, 56);
+    }
 }
